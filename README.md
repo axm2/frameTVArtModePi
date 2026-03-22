@@ -127,10 +127,14 @@ cd frameTVArtModePi
 ### 8️⃣ Edit configuration
 Edit `watcher.py` and set:
 ```python
-FRAME_IP  = "192.168.68.XX"              # Replace with your Frame TV's static IP
-TOKEN_FILE = "/home/youruser/frame_token.txt"  # Confirm file location
-ATV_ID     = "YOUR-APPLE-TV-ID"          # Replace with the Apple TV ID from earlier
+FRAME_IP             = "192.168.68.XX"                    # Replace with your Frame TV's static IP
+TOKEN_FILE           = "/home/youruser/frame_token.txt"   # Confirm file location
+ATV_ID               = "YOUR-APPLE-TV-ID"                 # Replace with the Apple TV ID from earlier
+ATV_IP               = "192.168.68.XX"                    # Replace with your Apple TV's static IP (recommended)
+ATV_CREDENTIALS_FILE = "~/.pyatv.conf"                    # Default; only change if you moved the credentials file
 ```
+
+> `ATV_CREDENTIALS_FILE` is written automatically by the pairing wizard in step 5.
 
 ### 9️⃣ Test manually
 ```bash
@@ -175,7 +179,7 @@ sudo journalctl -u framewatcher -f
 ---
 
 ## 🧠 How it works
-1. **pyatv** polls the Apple TV’s Companion protocol for `power_state`.  
+1. **pyatv** (Python library) connects directly to the Apple TV and polls `power_state` using the Companion protocol (with AirPlay as fallback).  
 2. When Apple TV powers off → script waits 5 seconds.  
 3. The script sends `samsungtvws.shortcuts().power()` to the Frame TV until Art Mode = `"on"`.  
 4. Lost WebSocket sessions are auto-recovered by reinitializing connections.
