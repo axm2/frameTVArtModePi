@@ -2,18 +2,21 @@
 """
 Apple TV → Samsung Frame Art Mode watcher
 
-- Polls Apple TV power state via pyatv CLI (atvremote), first with Companion,
-  then falls back to AirPlay (more tolerant when ATV is sleepy).
+- Polls Apple TV power state via the pyatv Python library (Companion preferred,
+  AirPlay as fallback).
 - When Apple TV turns OFF, waits a bit, then restores Frame TV Art Mode.
 - Always uses *fresh* SamsungTVWS connections to avoid stale sockets.
 - Prints timestamped logs and never crashes the main loop.
 """
 
-import sys
+import asyncio
+import os
 import time
-import subprocess
 from datetime import datetime
 
+import pyatv
+from pyatv.const import PowerState
+from pyatv.storage.file_storage import FileStorage
 from samsungtvws import SamsungTVWS
 import urllib3
 
@@ -30,8 +33,12 @@ TOKEN_FILE = "/home/youruser/frame_token.txt"   # <-- set me
 # Apple TV identifier from `python -m pyatv.scripts.atvremote --scan-hosts ... wizard`
 ATV_ID = "YOUR-APPLE-TV-ID"         # <-- set me
 
-# (Optional) Apple TV static IP; speeds up atvremote and avoids discovery flakiness
+# (Optional) Apple TV static IP; speeds up discovery and avoids flakiness
 ATV_IP = "192.168.68.XX"            # <-- set me (recommended)
+
+# Path to the pyatv credentials file written by the pairing wizard
+# Default location: ~/.pyatv.conf  (created automatically when you run the wizard)
+ATV_CREDENTIALS_FILE = "~/.pyatv.conf"  # <-- change only if you moved the file
 
 # How long to wait after Apple TV turns off before touching the Frame (seconds)
 WAIT_AFTER_ATV_OFF = 5
@@ -58,67 +65,64 @@ def get_tv() -> SamsungTVWS:
     return SamsungTVWS(host=FRAME_IP, port=8002, token_file=TOKEN_FILE)
 
 
-def _atvremote_power_state(protocol: str, timeout: int = 5) -> str:
+async def _fetch_atv_power_state() -> PowerState:
     """
-    Call pyatv's atvremote once and return its stdout (or "" on error/timeout).
-    Suppresses stderr to avoid noisy asyncio tracebacks in systemd logs.
-    """
-    args = [
-        sys.executable, "-m", "pyatv.scripts.atvremote",
-        "--id", ATV_ID,
-        "--protocol", protocol,              # "companion" or "airplay"
-        "power_state",
-    ]
-    # If you know the ATV IP, pass it to skip network discovery
-    if ATV_IP:
-        args[5:5] = ["--address", ATV_IP]
+    Connect to Apple TV via the pyatv Python library and return its PowerState.
 
+    Loads stored credentials from ATV_CREDENTIALS_FILE (written by the pairing
+    wizard) so that the Companion protocol can be used when available.  If the
+    credentials file is missing or unreadable, pyatv falls back to AirPlay.
+
+    Returns PowerState.Unknown when the device cannot be found or connected.
+    """
+    loop = asyncio.get_running_loop()
+    hosts = [ATV_IP] if ATV_IP else None
+
+    # Load stored credentials (written by `atvremote wizard`)
+    storage = FileStorage(os.path.expanduser(ATV_CREDENTIALS_FILE), loop)
     try:
-        out = subprocess.check_output(
-            args,
-            text=True,
-            timeout=timeout,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        return out
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return ""
+        await storage.load()
+    except OSError:
+        storage = None  # credentials file missing; AirPlay may still work
+
+    scan_kwargs: dict = {"hosts": hosts, "identifier": ATV_ID}
+    if storage is not None:
+        scan_kwargs["storage"] = storage
+
+    configs = await pyatv.scan(loop, **scan_kwargs)
+    if not configs:
+        return PowerState.Unknown
+
+    config = configs[0]
+    atv = await pyatv.connect(config, loop)
+    try:
+        return atv.power.power_state
+    finally:
+        atv.close()
 
 
 def atv_on(max_retries: int = 5) -> bool:
     """
     Return True if Apple TV is ON, False otherwise.
 
-    Strategy:
-      1) Try Companion twice (fast/accurate when ATV is awake).
-      2) Fall back to AirPlay for the remaining tries (often works from light/deep sleep).
-      3) Short sleeps and total bound on retries to keep loop responsive.
+    Retries up to max_retries times, sleeping 1 second between attempts.
+    pyatv automatically prefers Companion (fast/accurate) when credentials are
+    available and falls back to AirPlay for the remaining protocols.
     """
-    # Companion fast path (2 tries)
-    for attempt in range(1, min(2, max_retries) + 1):
-        out = _atvremote_power_state("companion")
-        if out:
-            if "On" in out:
-                return True
-            if "Off" in out or "Standby" in out:
-                return False
-        if attempt > 1:
-            log(f"tv companion read failed (attempt {attempt}) -> {out!r}")
-        time.sleep(1)
-
-    # AirPlay fallback
     for attempt in range(1, max_retries + 1):
-        out = _atvremote_power_state("airplay")
-        if out:
-            if "On" in out:
+        try:
+            state = asyncio.run(_fetch_atv_power_state())
+            if state == PowerState.On:
                 return True
-            if "Off" in out or "Standby" in out:
+            if state == PowerState.Off:
                 return False
-        if attempt > 1:
-            log(f"tv airplay read failed (attempt {attempt}) -> {out!r}")
-        time.sleep(1)
+        except Exception as e:
+            if attempt > 1:
+                log(f"ATV power state read failed (attempt {attempt}): {e}")
+        if attempt < max_retries:
+            time.sleep(1)
 
-    log(f"tv power_state unresolved after {max_retries} airplay attempts → assuming OFF")
+    log(f"tv power_state unresolved after {max_retries} attempts → assuming OFF")
     return False
 
 
